@@ -1,5 +1,7 @@
+from functools import partial
+
 from django.db.models import signals
-from django.db import connection
+from django.db import connection, transaction
 
 try:
     from django.apps import apps
@@ -71,7 +73,7 @@ def index_update_obj(object_id):
 
     try:
         obj = model_class._default_manager.get(pk=pk)
-        index._get_backend(DEFAULT_ALIAS).update(index, [obj])
+        index.get_backend(DEFAULT_ALIAS).update(index, [obj])
     except model_class.DoesNotExist:
         pass
 
@@ -92,6 +94,22 @@ def index_delete_obj(object_id):
         return
 
     index.remove_object(object_id, using=DEFAULT_ALIAS)
+
+
+def _enqueue(func, object_id):
+    get_queue(QUEUE_NAME).enqueue(func, object_id)
+
+
+def enqueue_on_commit(func, instance):
+    """
+    Queue the job once the current transaction is committed.
+
+    Queued earlier, the worker could run before the commit, and so index the
+    old data or not find a new object at all. If the transaction is rolled
+    back, nothing is queued. Outside of a transaction the job is queued
+    right away.
+    """
+    transaction.on_commit(partial(_enqueue, func, get_identifier(instance)))
 
 
 class RQueueSignalProcessor(BaseSignalProcessor):
@@ -133,11 +151,19 @@ class RQueueSignalProcessor(BaseSignalProcessor):
             HaystackRqueueAppConfig.init = self.connect_signals
 
     def teardown(self):
-        signals.post_save.disconnect(self.enqueue_save)
-        signals.post_delete.disconnect(self.enqueue_delete)
+        # Disconnect with the same sender and dispatch_uid used to connect,
+        # otherwise the receivers are not found and stay connected.
+        for using in self.connections.connections_info.keys():
+            for model_class in self.connections[using].get_unified_index().get_indexed_models():
+                signals.post_save.disconnect(
+                    sender=model_class,
+                    dispatch_uid=self._get_dispatch_uid(model_class) + '-save')
+                signals.post_delete.disconnect(
+                    sender=model_class,
+                    dispatch_uid=self._get_dispatch_uid(model_class) + '-delete')
 
     def enqueue_save(self, instance, **kwargs):
-        get_queue(QUEUE_NAME).enqueue(index_update_obj, get_identifier(instance))
+        enqueue_on_commit(index_update_obj, instance)
 
     def enqueue_delete(self, instance, **kwargs):
-        get_queue(QUEUE_NAME).enqueue(index_delete_obj, get_identifier(instance))
+        enqueue_on_commit(index_delete_obj, instance)
